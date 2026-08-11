@@ -89,11 +89,15 @@ compact the current session
 ```
 
 The bridge posts the acknowledgement directly to the originating chat/thread,
-waits for any active agent turn to settle, calls Pi's documented `ctx.compact`,
-then disconnects Slack before writing one byte to the pipe. A failed Slack post
-or compaction does not signal. Overlapping inbound messages are serialized and
-held out of the replaced context. Custom instructions are validated untrimmed,
-reject controls, and are limited to 500 Unicode code points.
+waits for any active agent turn to settle, and calls Pi's documented
+`ctx.compact` on the current event context under session/request generation
+guards. It retains and retries the live Slack app when disconnect rejects, and
+writes one byte to the pipe only after disconnect succeeds. A failed Slack post,
+compaction, or final disconnect does not signal. Ordinary overlapping chats and
+threads hold their production queue item through `agent_settled`, preserving the
+response destination. Custom instructions are validated from raw provider text
+before trimming, reject C0/DEL/C1 controls, and are limited to 500 Unicode code
+points.
 
 This is an embedding API, not a native Slack slash command. Do not set the
 variable to a pathname, regular file, or public FIFO. Keep the read end in the
