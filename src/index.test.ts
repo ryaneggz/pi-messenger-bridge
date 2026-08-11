@@ -147,6 +147,13 @@ describe("real extension remote-turn path", () => {
     const app = boltState.apps[0];
     expect(app).toBeDefined();
 
+    await h.emit("turn_start", { turnIndex: 0, timestamp: Date.now() });
+    await h.emit("message_start", assistant("local assistant streaming"));
+    await h.emit("tool_execution_start", {
+      toolCallId: "local-tool-1",
+      toolName: "read",
+      args: { path: "local-only" },
+    });
     const remote = inbound(app, {
       channel: "C111",
       text: "queued during local tools",
