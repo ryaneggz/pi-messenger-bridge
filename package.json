@@ -13,6 +13,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "prepare": "npm run build",
     "watch": "tsc --watch",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run build",
@@ -59,9 +60,9 @@
     "CHANGELOG.md"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.74",
-    "@earendil-works/pi-coding-agent": ">=0.74",
-    "@earendil-works/pi-tui": ">=0.74"
+    "@earendil-works/pi-ai": ">=0.80.4",
+    "@earendil-works/pi-coding-agent": ">=0.80.4",
+    "@earendil-works/pi-tui": ">=0.80.4"
   },
   "dependencies": {
     "@slack/bolt": "^4.6.0",

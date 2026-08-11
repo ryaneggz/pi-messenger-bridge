@@ -1,11 +1,13 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { randomBytes } from "node:crypto";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
+import { createCompactSocketNotifier, RemoteCompactController } from "./compact-control.js";
 import { loadConfig, saveConfig } from "./config.js";
-import { extractTextFromMessage, formatToolCalls, hasToolCalls, splitMessage } from "./formatting.js";
+import { extractTextFromMessage, formatToolCalls, splitMessage } from "./formatting.js";
 import { acquireLock, releaseLock } from "./lock.js";
 import { DiscordProvider } from "./transports/discord.js";
 import { TransportManager } from "./transports/manager.js";
@@ -21,11 +23,60 @@ import { createStatusWidget } from "./ui/status-widget.js";
  * pi-remote-pilot extension
  * Bridges messenger apps (Telegram, WhatsApp, Slack, Discord) into pi
  */
+const REMOTE_REQUEST_MARKER_RE = /\n\n<!-- pi-messenger-bridge-request:([0-9a-f]{64}) -->$/;
+
+function appendRemoteRequestMarker(text: string, requestId: string): string {
+  return `${text}\n\n<!-- pi-messenger-bridge-request:${requestId} -->`;
+}
+
+function readRemoteRequestMarker(message: UserMessage):
+  | { requestId: string; content: UserMessage["content"] }
+  | undefined {
+  if (typeof message.content !== "string") return undefined;
+  const match = REMOTE_REQUEST_MARKER_RE.exec(message.content);
+  if (!match) return undefined;
+  return {
+    requestId: match[1],
+    content: message.content.slice(0, match.index),
+  };
+}
+
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let pendingRemoteChat: PendingRemoteChat | null = null;
+  type RemoteTurn = {
+    requestId: string;
+    chat: PendingRemoteChat;
+    settle: () => void;
+  };
+  type UserTurnSource =
+    | { kind: "local" }
+    | { kind: "remote"; remoteTurn: RemoteTurn };
+  const pendingRemoteTurns = new Map<string, RemoteTurn>();
+  let activeRemoteTurn: RemoteTurn | undefined;
+  let activeUserTurnSource: UserTurnSource | undefined;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  const compactNotifier = createCompactSocketNotifier();
+  const compactController = compactNotifier
+    ? new RemoteCompactController({
+        sendMessage: async (message, text) => {
+          await transportManager.sendMessage(
+            message.chatId,
+            message.transport,
+            text,
+            message.threadId
+          );
+        },
+        disconnectTransport: async (transport) => {
+          await transportManager.disconnectTransport(transport);
+        },
+        notifySupervisor: compactNotifier,
+        onError: (message, error) => {
+          const detail = error instanceof Error ? `: ${error.message}` : "";
+          console.error(`[msg-bridge] ${message}${detail}`);
+        },
+      })
+    : undefined;
 
   /**
    * Update status widget
@@ -68,6 +119,7 @@ export default function (pi: ExtensionAPI): void {
    */
   pi.on("session_start", async (_event, context) => {
     ctx = context;
+    compactController?.startSession(context);
 
     const config = loadConfig();
 
@@ -175,16 +227,44 @@ export default function (pi: ExtensionAPI): void {
       ctx.ui.notify(`❌ Transport initialization failed: ${err.message}`, "error");
     });
 
-    transportManager.onMessage((msg) => {
-      pendingRemoteChat = {
-        chatId: msg.chatId,
-        transport: msg.transport,
-        username: msg.username,
-        messageId: msg.messageId,
-      };
+    transportManager.onMessage(async (msg) => {
+      // This callback receives only transport-authorized messages. The compact
+      // controller owns its exact request end-to-end: origin/thread ack,
+      // compaction, Slack intake shutdown, then private supervisor notification.
+      if (await compactController?.handleAuthorizedMessage(msg)) return;
 
-      const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      pi.sendUserMessage(taggedMessage, { deliverAs: "followUp" });
+      // Keep the TransportManager's production inbound queue item pending until
+      // Pi confirms this exact agent run has fully settled. Do not bind its
+      // destination yet: sendUserMessage() may only enqueue behind an unrelated
+      // local/TUI turn. An unpredictable request id correlates metadata when
+      // this exact user message actually starts; it is not an authentication
+      // secret and is removed at message_end before persistence/provider use.
+      await new Promise<void>((resolve, reject) => {
+        const requestId = randomBytes(32).toString("hex");
+        const remoteTurn: RemoteTurn = {
+          requestId,
+          chat: {
+            chatId: msg.chatId,
+            transport: msg.transport,
+            username: msg.username,
+            messageId: msg.messageId,
+            threadId: msg.threadId,
+          },
+          settle: resolve,
+        };
+        pendingRemoteTurns.set(requestId, remoteTurn);
+
+        const normalizedContent = msg.content.trim();
+        const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${normalizedContent}`;
+        try {
+          pi.sendUserMessage(appendRemoteRequestMarker(taggedMessage, requestId), {
+            deliverAs: "followUp",
+          });
+        } catch (error) {
+          pendingRemoteTurns.delete(requestId);
+          reject(error);
+        }
+      });
     });
 
     transportManager.onError((err, transport) => {
@@ -195,14 +275,59 @@ export default function (pi: ExtensionAPI): void {
   });
 
   /**
+   * Record the source of every user turn, not just whether a remote queue item
+   * remains unsettled. A local/TUI steer or follow-up can start before the
+   * remote queue item reaches agent_settled; from that message_start onward its
+   * assistant turn must stay local while the remote queue item still settles.
+   */
+  pi.on("message_start", async (event, _context) => {
+    if (event.message.role !== "user") return;
+    const marker = readRemoteRequestMarker(event.message);
+    if (!marker) {
+      activeUserTurnSource = { kind: "local" };
+      return;
+    }
+    const remoteTurn = pendingRemoteTurns.get(marker.requestId);
+    if (!remoteTurn) {
+      activeUserTurnSource = { kind: "local" };
+      return;
+    }
+    if (activeRemoteTurn) {
+      throw new Error("Remote user message started before the active remote turn settled");
+    }
+    pendingRemoteTurns.delete(marker.requestId);
+    activeRemoteTurn = remoteTurn;
+    activeUserTurnSource = { kind: "remote", remoteTurn };
+  });
+
+  /** Remove the internal correlation marker before LLM context/session storage. */
+  pi.on("message_end", async (event, _context) => {
+    if (event.message.role !== "user") return;
+    const marker = readRemoteRequestMarker(event.message);
+    if (!marker) return;
+    if (
+      activeRemoteTurn?.requestId !== marker.requestId &&
+      !pendingRemoteTurns.has(marker.requestId)
+    ) return;
+
+    return {
+      message: {
+        ...event.message,
+        content: marker.content,
+      },
+    };
+  });
+
+  /**
    * Handle turn start - send typing indicator
    */
   pi.on("turn_start", async (_event, _context) => {
-    if (pendingRemoteChat) {
+    const source = activeUserTurnSource;
+    if (source?.kind === "remote") {
       try {
         await transportManager.sendTyping(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport
+          source.remoteTurn.chat.chatId,
+          source.remoteTurn.chat.transport
         );
       } catch (_err) {
         // Ignore typing indicator errors
@@ -214,13 +339,14 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn end - send response back to messenger
    */
   pi.on("turn_end", async (event, _context) => {
-    if (!pendingRemoteChat) return;
+    const source = activeUserTurnSource;
+    if (source?.kind !== "remote") return;
+    const remoteTurn = source.remoteTurn;
 
     try {
       const message = event.message as AssistantMessage;
       const responseText = extractTextFromMessage(message);
       const toolCallsText = formatToolCalls(message);
-      const hasPendingTools = hasToolCalls(message);
       const config = loadConfig();
 
       const parts: string[] = [];
@@ -240,29 +366,47 @@ export default function (pi: ExtensionAPI): void {
       const chunks = splitMessage(fullText, 4000);
       for (const chunk of chunks) {
         await transportManager.sendMessage(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport,
-          chunk
+          remoteTurn.chat.chatId,
+          remoteTurn.chat.transport,
+          chunk,
+          remoteTurn.chat.threadId
         );
       }
-
-      if (!hasPendingTools) {
-        pendingRemoteChat = null;
-      }
     } catch (err) {
-      const transport = pendingRemoteChat?.transport ?? "unknown";
       ctx.ui.notify(
-        `Failed to send response to ${transport}: ${(err as Error).message}`,
+        `Failed to send response to ${remoteTurn.chat.transport}: ${(err as Error).message}`,
         "error"
       );
-      pendingRemoteChat = null;
+    }
+  });
+
+  pi.on("agent_settled", async (_event, context) => {
+    compactController?.agentSettled(context);
+
+    // Release exactly the queue item that owned the settled agent run. A local
+    // steer may have replaced the active user-turn source without discarding
+    // this queue owner. The next authenticated callback remains FIFO-blocked
+    // until the shared run settles here.
+    const remoteTurn = activeRemoteTurn;
+    activeUserTurnSource = undefined;
+    if (remoteTurn) {
+      activeRemoteTurn = undefined;
+      remoteTurn.settle();
     }
   });
 
   /**
-   * Cleanup on session exit — release lock and disconnect transports
+   * Cleanup on session exit — invalidate late compact callbacks, release lock,
+   * and disconnect transports.
    */
   pi.on("session_shutdown", async (_event, _context) => {
+    compactController?.shutdownSession();
+    const remoteTurn = activeRemoteTurn;
+    activeRemoteTurn = undefined;
+    activeUserTurnSource = undefined;
+    remoteTurn?.settle();
+    for (const pending of pendingRemoteTurns.values()) pending.settle();
+    pendingRemoteTurns.clear();
     await transportManager.disconnectAll();
     releaseLock();
   });

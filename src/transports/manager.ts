@@ -6,8 +6,9 @@ import type { ITransportProvider } from "./interface.js";
  */
 export class TransportManager {
   private transports = new Map<string, ITransportProvider>();
-  private messageHandler?: (message: ExternalMessage) => void;
+  private messageHandler?: (message: ExternalMessage) => void | Promise<void>;
   private errorHandler?: (error: Error, transport: string) => void;
+  private inboundQueue: Promise<void> = Promise.resolve();
 
   /**
    * Register a transport provider
@@ -17,9 +18,16 @@ export class TransportManager {
 
     // Forward messages from this transport
     transport.onMessage((msg) => {
-      if (this.messageHandler) {
-        this.messageHandler(msg);
-      }
+      // Transport SDKs can invoke callbacks concurrently. Serialize all
+      // authenticated inbound messages so control requests and ordinary turns
+      // have one deterministic order across chats.
+      this.inboundQueue = this.inboundQueue
+        .then(async () => {
+          await this.messageHandler?.(msg);
+        })
+        .catch((error) => {
+          this.errorHandler?.(error as Error, transport.type);
+        });
     });
 
     // Forward errors from this transport
@@ -67,12 +75,22 @@ export class TransportManager {
   }
 
   /**
+   * Disconnect one transport without disturbing sibling messenger providers.
+   */
+  async disconnectTransport(type: string): Promise<void> {
+    const transport = this.transports.get(type);
+    if (!transport) return;
+    await transport.disconnect();
+  }
+
+  /**
    * Send a message to a specific chat via a specific transport
    */
   async sendMessage(
     chatId: string,
     transportType: string,
-    text: string
+    text: string,
+    threadId?: string
   ): Promise<void> {
     const transport = this.transports.get(transportType);
     if (!transport) {
@@ -81,7 +99,7 @@ export class TransportManager {
     if (!transport.isConnected) {
       throw new Error(`Transport ${transportType} not connected`);
     }
-    await transport.sendMessage(chatId, text);
+    await transport.sendMessage(chatId, text, threadId);
   }
 
   /**
@@ -97,7 +115,7 @@ export class TransportManager {
   /**
    * Register handler for incoming messages from all transports
    */
-  onMessage(handler: (message: ExternalMessage) => void): void {
+  onMessage(handler: (message: ExternalMessage) => void | Promise<void>): void {
     this.messageHandler = handler;
   }
 
