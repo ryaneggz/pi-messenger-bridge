@@ -48,8 +48,12 @@ export default function (pi: ExtensionAPI): void {
     chat: PendingRemoteChat;
     settle: () => void;
   };
+  type UserTurnSource =
+    | { kind: "local" }
+    | { kind: "remote"; remoteTurn: RemoteTurn };
   const pendingRemoteTurns = new Map<string, RemoteTurn>();
   let activeRemoteTurn: RemoteTurn | undefined;
+  let activeUserTurnSource: UserTurnSource | undefined;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
   const compactNotifier = createCompactSocketNotifier();
@@ -271,22 +275,29 @@ export default function (pi: ExtensionAPI): void {
   });
 
   /**
-   * Bind a queued remote destination only when its exact user message starts.
-   * A local turn that is still finishing while Slack arrives therefore has no
-   * remote destination and cannot leak its turn_end response.
+   * Record the source of every user turn, not just whether a remote queue item
+   * remains unsettled. A local/TUI steer or follow-up can start before the
+   * remote queue item reaches agent_settled; from that message_start onward its
+   * assistant turn must stay local while the remote queue item still settles.
    */
   pi.on("message_start", async (event, _context) => {
     if (event.message.role !== "user") return;
     const marker = readRemoteRequestMarker(event.message);
-    if (!marker) return;
-
+    if (!marker) {
+      activeUserTurnSource = { kind: "local" };
+      return;
+    }
     const remoteTurn = pendingRemoteTurns.get(marker.requestId);
-    if (!remoteTurn) return;
+    if (!remoteTurn) {
+      activeUserTurnSource = { kind: "local" };
+      return;
+    }
     if (activeRemoteTurn) {
       throw new Error("Remote user message started before the active remote turn settled");
     }
     pendingRemoteTurns.delete(marker.requestId);
     activeRemoteTurn = remoteTurn;
+    activeUserTurnSource = { kind: "remote", remoteTurn };
   });
 
   /** Remove the internal correlation marker before LLM context/session storage. */
@@ -311,11 +322,12 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn start - send typing indicator
    */
   pi.on("turn_start", async (_event, _context) => {
-    if (activeRemoteTurn) {
+    const source = activeUserTurnSource;
+    if (source?.kind === "remote") {
       try {
         await transportManager.sendTyping(
-          activeRemoteTurn.chat.chatId,
-          activeRemoteTurn.chat.transport
+          source.remoteTurn.chat.chatId,
+          source.remoteTurn.chat.transport
         );
       } catch (_err) {
         // Ignore typing indicator errors
@@ -327,8 +339,9 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn end - send response back to messenger
    */
   pi.on("turn_end", async (event, _context) => {
-    const remoteTurn = activeRemoteTurn;
-    if (!remoteTurn) return;
+    const source = activeUserTurnSource;
+    if (source?.kind !== "remote") return;
+    const remoteTurn = source.remoteTurn;
 
     try {
       const message = event.message as AssistantMessage;
@@ -370,9 +383,12 @@ export default function (pi: ExtensionAPI): void {
   pi.on("agent_settled", async (_event, context) => {
     compactController?.agentSettled(context);
 
-    // Release exactly the queue item that owned the settled agent run. The next
-    // authenticated transport callback cannot start until this resolver runs.
+    // Release exactly the queue item that owned the settled agent run. A local
+    // steer may have replaced the active user-turn source without discarding
+    // this queue owner. The next authenticated callback remains FIFO-blocked
+    // until the shared run settles here.
     const remoteTurn = activeRemoteTurn;
+    activeUserTurnSource = undefined;
     if (remoteTurn) {
       activeRemoteTurn = undefined;
       remoteTurn.settle();
@@ -387,6 +403,7 @@ export default function (pi: ExtensionAPI): void {
     compactController?.shutdownSession();
     const remoteTurn = activeRemoteTurn;
     activeRemoteTurn = undefined;
+    activeUserTurnSource = undefined;
     remoteTurn?.settle();
     for (const pending of pendingRemoteTurns.values()) pending.settle();
     pendingRemoteTurns.clear();

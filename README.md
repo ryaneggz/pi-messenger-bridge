@@ -101,8 +101,11 @@ threads hold their production queue item through `agent_settled`. Their
 Slack destination is activated only when the exact queued user message begins:
 a per-request unpredictable internal id correlates metadata at `message_start`,
 and a supported `message_end` replacement strips the marker before the message
-reaches provider context or session storage. A local/TUI `turn_end` that occurs
-before that boundary therefore stays local. Custom instructions are validated from raw provider text
+reaches provider context or session storage. The bridge then tracks every active
+user turn's source explicitly: any unmarked local/TUI steer or follow-up
+`message_start` switches delivery back to local even if the prior remote queue
+item remains unsettled. That queue item still releases at `agent_settled`, so
+FIFO and later cross-chat/thread delivery remain intact. Custom instructions are validated from raw provider text
 before trimming, reject C0/DEL/C1 controls, and are limited to 500 Unicode code
 points.
 

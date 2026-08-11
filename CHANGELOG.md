@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Hold each authenticated remote queue item through `agent_settled` so overlapping chats and Slack threads cannot overwrite response correlation.
-- Activate a remote response destination only when its exact queued user message begins, correlate identical content with unpredictable per-request internal ids, and strip the marker through Pi's finalized-message replacement before provider/session use so a preceding local turn stays local.
+- Activate a remote response destination only when its exact queued user message begins, track every active user turn's source so later local/TUI steering and follow-ups cannot inherit an unsettled remote destination, correlate identical content with unpredictable per-request internal ids, and strip the marker through Pi's finalized-message replacement before provider/session use.
 - Use the current compaction event context under session/request generation guards instead of relying on `ExtensionContext` wrapper identity.
 - Preserve raw Slack text through compact parsing, and retain/retry a live Slack app when disconnect rejects before supervisor notification.
 - Validate optional `/compact` instructions before trimming so leading or trailing control characters cannot bypass rejection.

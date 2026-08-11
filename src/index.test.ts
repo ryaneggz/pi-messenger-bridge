@@ -188,6 +188,94 @@ describe("real extension remote-turn path", () => {
     await h.emit("session_shutdown", { reason: "quit" });
   });
 
+  it("switches an active remote run to local steering without leaking or breaking FIFO", async () => {
+    const h = extensionHarness();
+    await h.emit("session_start", { reason: "startup" });
+    await flush();
+    const app = boltState.apps[0];
+
+    const first = inbound(app, {
+      channel: "C111",
+      text: "remote before steer",
+      ts: "111.1",
+      thread_ts: "110.1",
+    });
+    await flush();
+    const firstUser = queuedUserMessage(h.sendUserMessage);
+    await h.emit("message_start", { message: firstUser });
+    await h.emit("message_end", { message: firstUser });
+
+    // Steering begins a new local user turn before the remote-owned queue item
+    // settles. Its response must not inherit the still-recorded Slack target.
+    await h.emit("message_start", {
+      message: { role: "user", content: "local steer", timestamp: Date.now() },
+    });
+    await h.emit("turn_end", assistant("local steered response"));
+    expect(app.postMessage).not.toHaveBeenCalled();
+
+    await h.emit("agent_settled", {}, { ...h.context });
+    await first;
+
+    // Settling the shared run releases the production queue safely, and the
+    // next remote request still activates and replies to its exact thread.
+    const second = inbound(app, {
+      channel: "C222",
+      text: "remote after steer",
+      ts: "222.2",
+      thread_ts: "220.2",
+    });
+    await flush();
+    expect(h.sendUserMessage).toHaveBeenCalledTimes(2);
+    const secondUser = queuedUserMessage(h.sendUserMessage, 1);
+    await h.emit("message_start", { message: secondUser });
+    await h.emit("message_end", { message: secondUser });
+    await h.emit("turn_end", assistant("later remote response"));
+    expect(app.postMessage).toHaveBeenCalledExactlyOnceWith({
+      channel: "C222",
+      text: "later remote response",
+      thread_ts: "220.2",
+    });
+    await h.emit("agent_settled", {}, { ...h.context });
+    await second;
+    await h.emit("session_shutdown", { reason: "quit" });
+  });
+
+  it("keeps a local follow-up local after posting a remote response", async () => {
+    const h = extensionHarness();
+    await h.emit("session_start", { reason: "startup" });
+    await flush();
+    const app = boltState.apps[0];
+
+    const remote = inbound(app, {
+      channel: "C111",
+      text: "remote request",
+      ts: "333.3",
+      thread_ts: "330.3",
+    });
+    await flush();
+    const remoteUser = queuedUserMessage(h.sendUserMessage);
+    await h.emit("message_start", { message: remoteUser });
+    await h.emit("message_end", { message: remoteUser });
+    await h.emit("turn_end", assistant("remote response"));
+    expect(app.postMessage).toHaveBeenCalledExactlyOnceWith({
+      channel: "C111",
+      text: "remote response",
+      thread_ts: "330.3",
+    });
+
+    // Pi may consume a queued local follow-up before agent_settled. The
+    // unresolved remote queue owner must not make this second turn remote.
+    await h.emit("message_start", {
+      message: { role: "user", content: "local follow-up", timestamp: Date.now() },
+    });
+    await h.emit("turn_end", assistant("local follow-up response"));
+    expect(app.postMessage).toHaveBeenCalledTimes(1);
+
+    await h.emit("agent_settled", {}, { ...h.context });
+    await remote;
+    await h.emit("session_shutdown", { reason: "quit" });
+  });
+
   it("holds FIFO correlation for identical content across two chats and threads", async () => {
     const h = extensionHarness();
     await h.emit("session_start", { reason: "startup" });
