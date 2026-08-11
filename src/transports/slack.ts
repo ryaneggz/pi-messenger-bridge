@@ -192,7 +192,10 @@ export class SlackProvider implements ITransportProvider {
         const externalMessage: ExternalMessage = {
           chatId: channelId,
           transport: this.type,
-          content: text.trim(),
+          // Preserve the provider payload byte-for-byte through authenticated
+          // compact parsing. The extension trims only after compact control has
+          // rejected leading/trailing C0, DEL, or C1 instruction characters.
+          content: text,
           username: username,
           userId: userId,
           timestamp: new Date(parseFloat(ts) * 1000),
@@ -280,11 +283,18 @@ export class SlackProvider implements ITransportProvider {
   }
 
   async disconnect(): Promise<void> {
-    if (this.app) {
+    const app = this.app;
+    if (app) {
       try {
-        await this.app.stop();
-      } catch {
-        // Ignore stop errors
+        await app.stop();
+      } catch (error) {
+        // A failed stop is still a live intake surface. Preserve the exact app
+        // handle and connected state so the controller can retry it; never tell
+        // the supervisor to restart Pi while Slack may still be connected.
+        throw new Error(`Slack disconnect failed: ${(error as Error).message}`);
+      }
+      if (this.app !== app) {
+        throw new Error("Slack disconnect failed: active app changed while stopping");
       }
       this.app = null;
     }

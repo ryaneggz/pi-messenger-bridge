@@ -36,10 +36,12 @@ function harness(initiallyIdle = true) {
   const disconnectTransport = vi.fn().mockResolvedValue(undefined);
   const notifySupervisor = vi.fn();
   const onError = vi.fn();
+  const waitBeforeDisconnectRetry = vi.fn().mockResolvedValue(undefined);
   const controller = new RemoteCompactController({
     sendMessage,
     disconnectTransport,
     notifySupervisor,
+    waitBeforeDisconnectRetry,
     onError,
   });
   controller.startSession(context as any);
@@ -51,6 +53,7 @@ function harness(initiallyIdle = true) {
     notifySupervisor,
     onError,
     sendMessage,
+    waitBeforeDisconnectRetry,
     setIdle(value: boolean) {
       idle = value;
     },
@@ -179,8 +182,15 @@ describe("authenticated remote compact controller", () => {
     h.controller.agentSettled({ ...h.context, isIdle: () => false } as any);
     expect(h.compact).not.toHaveBeenCalled();
     h.setIdle(true);
-    h.controller.agentSettled(h.context as any);
-    expect(h.compact).toHaveBeenCalledOnce();
+    const eventCompact = vi.fn();
+    const distinctEventContext = {
+      compact: eventCompact,
+      isIdle: () => true,
+    };
+    expect(distinctEventContext).not.toBe(h.context);
+    h.controller.agentSettled(distinctEventContext as any);
+    expect(h.compact).not.toHaveBeenCalled();
+    expect(eventCompact).toHaveBeenCalledOnce();
   });
 
   it("serializes overlapping requests and arbitrary direct-next messages", async () => {
@@ -239,6 +249,42 @@ describe("authenticated remote compact controller", () => {
     await flush();
     expect(h.notifySupervisor).toHaveBeenCalledOnce();
     expect(h.disconnectTransport.mock.invocationCallOrder[0]).toBeLessThan(h.notifySupervisor.mock.invocationCallOrder[0]);
+  });
+
+  it("retries Slack disconnect and sends no supervisor IPC until disconnect is confirmed", async () => {
+    const h = harness();
+    h.disconnectTransport
+      .mockRejectedValueOnce(new Error("socket stop rejected"))
+      .mockResolvedValueOnce(undefined);
+
+    await h.controller.handleAuthorizedMessage(message("compact session"));
+    h.compact.mock.calls[0][0].onComplete();
+    await flush();
+    await flush();
+
+    expect(h.disconnectTransport).toHaveBeenCalledTimes(2);
+    expect(h.waitBeforeDisconnectRetry).toHaveBeenCalledWith(1);
+    expect(h.onError).toHaveBeenCalledWith(
+      "Failed to disconnect transport after compaction (attempt 1/3)",
+      expect.any(Error),
+    );
+    expect(h.notifySupervisor).toHaveBeenCalledOnce();
+    expect(h.disconnectTransport.mock.invocationCallOrder[1]).toBeLessThan(
+      h.notifySupervisor.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("never signals when every Slack disconnect attempt rejects", async () => {
+    const h = harness();
+    h.disconnectTransport.mockRejectedValue(new Error("still connected"));
+
+    await h.controller.handleAuthorizedMessage(message("compact session"));
+    h.compact.mock.calls[0][0].onComplete();
+    await flush();
+    await flush();
+
+    expect(h.disconnectTransport).toHaveBeenCalledTimes(3);
+    expect(h.notifySupervisor).not.toHaveBeenCalled();
   });
 
   it("re-arms after compact provider failure without disconnecting or signaling", async () => {

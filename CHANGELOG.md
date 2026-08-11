@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Require Pi `>=0.80.4`, the first release line with the `agent_settled` event needed to defer compaction until active work fully settles.
 
 ### Fixed
+- Hold each authenticated remote queue item through `agent_settled` so overlapping chats and Slack threads cannot overwrite response correlation.
+- Use the current compaction event context under session/request generation guards instead of relying on `ExtensionContext` wrapper identity.
+- Preserve raw Slack text through compact parsing, and retain/retry a live Slack app when disconnect rejects before supervisor notification.
 - Validate optional `/compact` instructions before trimming so leading or trailing control characters cannot bypass rejection.
 
 ## [0.4.0] - 2026-05-09

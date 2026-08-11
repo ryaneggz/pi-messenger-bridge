@@ -19,6 +19,24 @@ function makeProvider() {
   return { provider, postMessage };
 }
 
+describe("SlackProvider lifecycle", () => {
+  it("preserves the live app handle and propagates a rejected disconnect for retry", async () => {
+    const { provider } = makeProvider();
+    const app = (provider as any).app;
+    app.stop = vi.fn().mockRejectedValueOnce(new Error("socket still open")).mockResolvedValueOnce(undefined);
+    (provider as any)._isConnected = true;
+
+    await expect(provider.disconnect()).rejects.toThrow("Slack disconnect failed: socket still open");
+    expect((provider as any).app).toBe(app);
+    expect(provider.isConnected).toBe(true);
+
+    await expect(provider.disconnect()).resolves.toBeUndefined();
+    expect(app.stop).toHaveBeenCalledTimes(2);
+    expect((provider as any).app).toBeNull();
+    expect(provider.isConnected).toBe(false);
+  });
+});
+
 describe("SlackProvider.sendMessage", () => {
   it("includes thread_ts when a threadId is provided", async () => {
     const { provider, postMessage } = makeProvider();

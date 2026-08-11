@@ -50,6 +50,7 @@ type CompactControlDependencies = {
   sendMessage: (message: ExternalMessage, text: string) => Promise<void>;
   disconnectTransport: (transport: string) => Promise<void>;
   notifySupervisor: () => void;
+  waitBeforeDisconnectRetry?: (attempt: number) => Promise<void>;
   onError?: (message: string, error?: unknown) => void;
 };
 
@@ -57,7 +58,6 @@ type ActiveRequest = {
   id: number;
   generation: number;
   message: ExternalMessage;
-  context: CompactContext;
   customInstructions?: string;
 };
 
@@ -116,7 +116,6 @@ export class RemoteCompactController {
       id: ++this.nextRequestId,
       generation: this.generation,
       message,
-      context,
       customInstructions: parsed.customInstructions,
     };
     this.active = request;
@@ -137,31 +136,34 @@ export class RemoteCompactController {
 
     if (!this.isCurrent(request)) return true;
     this.phase = "acknowledged";
-    this.startCompactionWhenIdle(request);
+    this.startCompactionWhenIdle(request, context);
     return true;
   }
 
   agentSettled(context: CompactContext): void {
     const request = this.active;
-    if (!request || request.context !== context || this.phase !== "acknowledged") return;
-    this.startCompactionWhenIdle(request);
+    if (!request || this.phase !== "acknowledged") return;
+
+    // Pi may supply a fresh ExtensionContext wrapper for each event. Session and
+    // request generations establish ownership; the current event context is the
+    // only safe object on which to check idleness and invoke compact().
+    this.startCompactionWhenIdle(request, context);
   }
 
   private isCurrent(request: ActiveRequest): boolean {
     return (
       this.active?.id === request.id &&
       this.active.generation === request.generation &&
-      request.generation === this.generation &&
-      request.context === this.context
+      request.generation === this.generation
     );
   }
 
-  private startCompactionWhenIdle(request: ActiveRequest): void {
-    if (!this.isCurrent(request) || this.phase !== "acknowledged" || !request.context.isIdle()) return;
+  private startCompactionWhenIdle(request: ActiveRequest, context: CompactContext): void {
+    if (!this.isCurrent(request) || this.phase !== "acknowledged" || !context.isIdle()) return;
 
     this.phase = "compacting";
     try {
-      request.context.compact({
+      context.compact({
         customInstructions: request.customInstructions,
         onComplete: () => {
           void this.complete(request);
@@ -188,17 +190,31 @@ export class RemoteCompactController {
     // transport before notifying the supervisor. Late inbound callbacks see the
     // non-idle phase and cannot enter Pi's replaced session context.
     this.phase = "disconnecting";
-    try {
-      await this.dependencies.disconnectTransport(request.message.transport);
-    } catch (error) {
-      this.dependencies.onError?.("Failed to disconnect transport after compaction", error);
-    }
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await this.dependencies.disconnectTransport(request.message.transport);
+      } catch (error) {
+        this.dependencies.onError?.(
+          `Failed to disconnect transport after compaction (attempt ${attempt}/3)`,
+          error,
+        );
+        if (!this.isCurrent(request) || this.phase !== "disconnecting" || attempt === 3) return;
+        if (this.dependencies.waitBeforeDisconnectRetry) {
+          await this.dependencies.waitBeforeDisconnectRetry(attempt);
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (!this.isCurrent(request) || this.phase !== "disconnecting") return;
+        continue;
+      }
 
-    if (!this.isCurrent(request) || this.phase !== "disconnecting") return;
-    try {
-      this.dependencies.notifySupervisor();
-    } catch (error) {
-      this.dependencies.onError?.("Failed to notify supervisor after compaction", error);
+      if (!this.isCurrent(request) || this.phase !== "disconnecting") return;
+      try {
+        this.dependencies.notifySupervisor();
+      } catch (error) {
+        this.dependencies.onError?.("Failed to notify supervisor after compaction", error);
+      }
+      return;
     }
   }
 }

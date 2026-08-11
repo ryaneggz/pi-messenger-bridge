@@ -6,7 +6,7 @@ import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { createCompactFdNotifier, RemoteCompactController } from "./compact-control.js";
 import { loadConfig, saveConfig } from "./config.js";
-import { extractTextFromMessage, formatToolCalls, hasToolCalls, splitMessage } from "./formatting.js";
+import { extractTextFromMessage, formatToolCalls, splitMessage } from "./formatting.js";
 import { acquireLock, releaseLock } from "./lock.js";
 import { DiscordProvider } from "./transports/discord.js";
 import { TransportManager } from "./transports/manager.js";
@@ -24,7 +24,12 @@ import { createStatusWidget } from "./ui/status-widget.js";
  */
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let pendingRemoteChat: PendingRemoteChat | null = null;
+  let activeRemoteTurn:
+    | {
+        chat: PendingRemoteChat;
+        settle: () => void;
+      }
+    | undefined;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
   const compactNotifier = createCompactFdNotifier();
@@ -204,16 +209,36 @@ export default function (pi: ExtensionAPI): void {
       // compaction, Slack intake shutdown, then private supervisor notification.
       if (await compactController?.handleAuthorizedMessage(msg)) return;
 
-      pendingRemoteChat = {
-        chatId: msg.chatId,
-        transport: msg.transport,
-        username: msg.username,
-        messageId: msg.messageId,
-        threadId: msg.threadId,
-      };
+      // Keep the TransportManager's production inbound queue item pending until
+      // Pi confirms this exact agent run has fully settled. sendUserMessage()
+      // only enqueues the prompt; resolving here would let a second chat replace
+      // the response destination before the first turn_end.
+      await new Promise<void>((resolve, reject) => {
+        if (activeRemoteTurn) {
+          reject(new Error("Remote turn queue advanced before the active turn settled"));
+          return;
+        }
 
-      const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      pi.sendUserMessage(taggedMessage, { deliverAs: "followUp" });
+        activeRemoteTurn = {
+          chat: {
+            chatId: msg.chatId,
+            transport: msg.transport,
+            username: msg.username,
+            messageId: msg.messageId,
+            threadId: msg.threadId,
+          },
+          settle: resolve,
+        };
+
+        const normalizedContent = msg.content.trim();
+        const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${normalizedContent}`;
+        try {
+          pi.sendUserMessage(taggedMessage, { deliverAs: "followUp" });
+        } catch (error) {
+          activeRemoteTurn = undefined;
+          reject(error);
+        }
+      });
     });
 
     transportManager.onError((err, transport) => {
@@ -227,11 +252,11 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn start - send typing indicator
    */
   pi.on("turn_start", async (_event, _context) => {
-    if (pendingRemoteChat) {
+    if (activeRemoteTurn) {
       try {
         await transportManager.sendTyping(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport
+          activeRemoteTurn.chat.chatId,
+          activeRemoteTurn.chat.transport
         );
       } catch (_err) {
         // Ignore typing indicator errors
@@ -243,13 +268,13 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn end - send response back to messenger
    */
   pi.on("turn_end", async (event, _context) => {
-    if (!pendingRemoteChat) return;
+    const remoteTurn = activeRemoteTurn;
+    if (!remoteTurn) return;
 
     try {
       const message = event.message as AssistantMessage;
       const responseText = extractTextFromMessage(message);
       const toolCallsText = formatToolCalls(message);
-      const hasPendingTools = hasToolCalls(message);
       const config = loadConfig();
 
       const parts: string[] = [];
@@ -269,28 +294,30 @@ export default function (pi: ExtensionAPI): void {
       const chunks = splitMessage(fullText, 4000);
       for (const chunk of chunks) {
         await transportManager.sendMessage(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport,
+          remoteTurn.chat.chatId,
+          remoteTurn.chat.transport,
           chunk,
-          pendingRemoteChat.threadId
+          remoteTurn.chat.threadId
         );
       }
-
-      if (!hasPendingTools) {
-        pendingRemoteChat = null;
-      }
     } catch (err) {
-      const transport = pendingRemoteChat?.transport ?? "unknown";
       ctx.ui.notify(
-        `Failed to send response to ${transport}: ${(err as Error).message}`,
+        `Failed to send response to ${remoteTurn.chat.transport}: ${(err as Error).message}`,
         "error"
       );
-      pendingRemoteChat = null;
     }
   });
 
   pi.on("agent_settled", async (_event, context) => {
     compactController?.agentSettled(context);
+
+    // Release exactly the queue item that owned the settled agent run. The next
+    // authenticated transport callback cannot start until this resolver runs.
+    const remoteTurn = activeRemoteTurn;
+    if (remoteTurn) {
+      activeRemoteTurn = undefined;
+      remoteTurn.settle();
+    }
   });
 
   /**
@@ -299,6 +326,9 @@ export default function (pi: ExtensionAPI): void {
    */
   pi.on("session_shutdown", async (_event, _context) => {
     compactController?.shutdownSession();
+    const remoteTurn = activeRemoteTurn;
+    activeRemoteTurn = undefined;
+    remoteTurn?.settle();
     await transportManager.disconnectAll();
     releaseLock();
   });
