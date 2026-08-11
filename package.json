@@ -60,9 +60,9 @@
     "CHANGELOG.md"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.74",
-    "@earendil-works/pi-coding-agent": ">=0.74",
-    "@earendil-works/pi-tui": ">=0.74"
+    "@earendil-works/pi-ai": ">=0.80.4",
+    "@earendil-works/pi-coding-agent": ">=0.80.4",
+    "@earendil-works/pi-tui": ">=0.80.4"
   },
   "dependencies": {
     "@slack/bolt": "^4.6.0",

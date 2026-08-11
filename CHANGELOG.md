@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Add an opt-in, authenticated Slack compaction control for process supervisors: direct originating-thread acknowledgement, exact request correlation, active-turn settling, deterministic overlap serialization, transport disconnect, generation guards, and a private one-shot inherited pipe notification.
 
+### Changed
+- Require Pi `>=0.80.4`, the first release line with the `agent_settled` event needed to defer compaction until active work fully settles.
+
 ### Fixed
 - Validate optional `/compact` instructions before trimming so leading or trailing control characters cannot bypass rejection.
 
