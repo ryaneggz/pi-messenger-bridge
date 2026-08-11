@@ -1,8 +1,12 @@
+import { mkdtempSync, openSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   COMPACT_ACKNOWLEDGEMENT,
   COMPACT_BUSY_ACKNOWLEDGEMENT,
   COMPACT_INVALID_ACKNOWLEDGEMENT,
+  createCompactFdNotifier,
   MAX_COMPACT_INSTRUCTIONS,
   parseCompactRequest,
   RemoteCompactController,
@@ -104,6 +108,25 @@ describe("remote compact grammar", () => {
     "/compact-now",
   ])("does not broaden the control grammar: %s", (text) => {
     expect(parseCompactRequest(text)).toEqual({ kind: "none" });
+  });
+});
+
+describe("one-shot supervisor notifier", () => {
+  it("rejects absent, stdio, and malformed descriptor values", () => {
+    expect(createCompactFdNotifier(undefined)).toBeUndefined();
+    expect(createCompactFdNotifier("2")).toBeUndefined();
+    expect(createCompactFdNotifier("3x")).toBeUndefined();
+  });
+
+  it("writes exactly one completion byte and closes its inherited descriptor", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-compact-fd-"));
+    const path = join(dir, "signal");
+    const fd = openSync(path, "w");
+    const notify = createCompactFdNotifier(String(fd));
+    expect(notify).toBeTypeOf("function");
+    notify?.();
+    notify?.();
+    expect(readFileSync(path)).toEqual(Buffer.from("C"));
   });
 });
 
