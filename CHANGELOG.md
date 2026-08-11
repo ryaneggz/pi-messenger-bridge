@@ -8,13 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Add an opt-in, authenticated Slack compaction control for process supervisors: direct originating-thread acknowledgement, exact request correlation, active-turn settling, deterministic overlap serialization, transport disconnect, generation guards, and a private one-shot inherited pipe notification.
+- Add an opt-in, authenticated Slack compaction control for process supervisors: direct originating-thread acknowledgement, exact request correlation, active-turn settling, deterministic overlap serialization, transport disconnect, generation guards, and a private one-shot Unix-domain notification endpoint intended for exact-Pi peer-credential authentication.
 
 ### Changed
 - Require Pi `>=0.80.4`, the first release line with the `agent_settled` event needed to defer compaction until active work fully settles.
 
 ### Fixed
 - Hold each authenticated remote queue item through `agent_settled` so overlapping chats and Slack threads cannot overwrite response correlation.
+- Activate a remote response destination only when its exact queued user message begins, correlate identical content with unpredictable per-request internal ids, and strip the marker through Pi's finalized-message replacement before provider/session use so a preceding local turn stays local.
 - Use the current compaction event context under session/request generation guards instead of relying on `ExtensionContext` wrapper identity.
 - Preserve raw Slack text through compact parsing, and retain/retry a live Slack app when disconnect rejects before supervisor notification.
 - Validate optional `/compact` instructions before trimming so leading or trailing control characters cannot bypass rejection.

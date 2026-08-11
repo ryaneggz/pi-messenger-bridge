@@ -77,8 +77,11 @@ export PI_SLACK_APP_TOKEN="xapp-..."
 ##### Optional supervised compaction control
 
 Supervisors may opt in to an acknowledgement-first Slack compaction control by
-passing `PI_MSG_BRIDGE_COMPACT_FD=<fd>`, where `<fd>` is the write end of a
-private inherited one-shot pipe. The bridge then recognizes only these complete,
+passing `PI_MSG_BRIDGE_COMPACT_SOCKET=<absolute-path>`, where the path names a
+private mode-0600 Unix-domain listener that is ready before Pi starts. The
+listener must authenticate the exact Pi process with Linux peer credentials
+(`SO_PEERCRED`) or an equivalent OS identity check; the path is rendezvous
+metadata, not a secret. The bridge then recognizes only these complete,
 case-insensitive messages **after normal Slack authorization**:
 
 ```text
@@ -92,17 +95,22 @@ The bridge posts the acknowledgement directly to the originating chat/thread,
 waits for any active agent turn to settle, and calls Pi's documented
 `ctx.compact` on the current event context under session/request generation
 guards. It retains and retries the live Slack app when disconnect rejects, and
-writes one byte to the pipe only after disconnect succeeds. A failed Slack post,
+writes one byte to the socket only after disconnect succeeds. A failed Slack post,
 compaction, or final disconnect does not signal. Ordinary overlapping chats and
-threads hold their production queue item through `agent_settled`, preserving the
-response destination. Custom instructions are validated from raw provider text
+threads hold their production queue item through `agent_settled`. Their
+Slack destination is activated only when the exact queued user message begins:
+a per-request unpredictable internal id correlates metadata at `message_start`,
+and a supported `message_end` replacement strips the marker before the message
+reaches provider context or session storage. A local/TUI `turn_end` that occurs
+before that boundary therefore stays local. Custom instructions are validated from raw provider text
 before trimming, reject C0/DEL/C1 controls, and are limited to 500 Unicode code
 points.
 
-This is an embedding API, not a native Slack slash command. Do not set the
-variable to a pathname, regular file, or public FIFO. Keep the read end in the
-exact process supervisor and do not pass the write descriptor to tool child
-processes.
+This is an embedding API, not a native Slack slash command. Keep the socket in
+a mode-0700 directory, set the socket itself to mode 0600, authenticate the
+exact supervised Pi PID, accept only the one-byte protocol once, and unlink it
+on every exit. A tool child can read its parent environment and learn the path;
+that knowledge grants no authority because its peer PID differs.
 
 #### Discord
 
@@ -212,7 +220,7 @@ Environment variables override file config:
 - `PI_WHATSAPP_AUTH_PATH` — WhatsApp session directory (default: `~/.pi/msg-bridge-whatsapp-auth`)
 - `PI_SLACK_BOT_TOKEN` — Slack bot token (xoxb-...)
 - `PI_SLACK_APP_TOKEN` — Slack app token (xapp-...)
-- `PI_MSG_BRIDGE_COMPACT_FD` — optional inherited private one-shot pipe descriptor for supervised Slack compaction (advanced embedding API)
+- `PI_MSG_BRIDGE_COMPACT_SOCKET` — optional private Unix-domain endpoint for exact-peer supervised Slack compaction (advanced embedding API; path is not a secret)
 - `PI_DISCORD_TOKEN` — Discord bot token
 - `PI_MATRIX_HOMESERVER` — Matrix homeserver URL (e.g. `https://matrix.org`)
 - `PI_MATRIX_ACCESS_TOKEN` — Matrix access token

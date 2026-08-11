@@ -1,4 +1,4 @@
-import { closeSync, mkdtempSync, openSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -95,10 +95,12 @@ function extensionHarness() {
     ui,
   };
 
-  async function emit(name: string, event: any = {}, eventContext: any = context): Promise<void> {
+  async function emit(name: string, event: any = {}, eventContext: any = context): Promise<any> {
+    let result: any;
     for (const handler of handlers.get(name) ?? []) {
-      await handler(event, eventContext);
+      result = (await handler(event, eventContext)) ?? result;
     }
+    return result;
   }
 
   return { compact, context, emit, sendUserMessage, ui };
@@ -117,44 +119,83 @@ function assistant(text: string) {
   return { message: { role: "assistant", content: [{ type: "text", text }] } };
 }
 
-let notifierFd: number | undefined;
+function queuedUserMessage(sendUserMessage: ReturnType<typeof vi.fn>, call = 0) {
+  const content = sendUserMessage.mock.calls[call]?.[0];
+  expect(content).toBeTypeOf("string");
+  return { role: "user", content, timestamp: Date.now() };
+}
+
+function visibleRemoteText(content: string): string {
+  return content.replace(/\n\n<!-- pi-messenger-bridge-request:[0-9a-f]{64} -->$/, "");
+}
 
 beforeEach(() => {
   boltState.apps.length = 0;
   const dir = mkdtempSync(join(tmpdir(), "bridge-index-test-"));
-  notifierFd = openSync(join(dir, "compact-signal"), "w");
-  process.env.PI_MSG_BRIDGE_COMPACT_FD = String(notifierFd);
+  process.env.PI_MSG_BRIDGE_COMPACT_SOCKET = join(dir, "compact.sock");
 });
 
 afterEach(() => {
-  delete process.env.PI_MSG_BRIDGE_COMPACT_FD;
-  if (notifierFd !== undefined) {
-    try {
-      closeSync(notifierFd);
-    } catch {
-      // The one-shot notifier closes its descriptor after successful compact.
-    }
-  }
-  notifierFd = undefined;
+  delete process.env.PI_MSG_BRIDGE_COMPACT_SOCKET;
 });
 
 describe("real extension remote-turn path", () => {
-  it("holds each production queue item through agent_settled across overlapping chats and threads", async () => {
+  it("keeps a Slack arrival destination inactive until its user message starts", async () => {
     const h = extensionHarness();
     await h.emit("session_start", { reason: "startup" });
     await flush();
     const app = boltState.apps[0];
     expect(app).toBeDefined();
 
-    const first = inbound(app, { channel: "C111", text: "first request", ts: "101.1", thread_ts: "100.1" });
-    const second = inbound(app, { channel: "C222", text: "second request", ts: "202.2", thread_ts: "200.2" });
+    const remote = inbound(app, {
+      channel: "C111",
+      text: "queued during local tools",
+      ts: "101.1",
+      thread_ts: "100.1",
+    });
+    await flush();
+    expect(h.sendUserMessage).toHaveBeenCalledOnce();
+
+    // Slack arrived while a local assistant/tool turn was still active. Its
+    // turn_end must remain local because the queued remote user message has not
+    // begun yet.
+    await h.emit("turn_end", assistant("local response"));
+    expect(app.postMessage).not.toHaveBeenCalled();
+
+    const user = queuedUserMessage(h.sendUserMessage);
+    await h.emit("message_start", { message: user });
+    const replacement = await h.emit("message_end", { message: user });
+    expect(replacement.message.content).toBe(
+      "[📱 @Ryan via slack]: queued during local tools",
+    );
+    expect(replacement.message.content).not.toContain("pi-messenger-bridge-request");
+
+    await h.emit("turn_end", assistant("remote response"));
+    expect(app.postMessage).toHaveBeenCalledExactlyOnceWith({
+      channel: "C111",
+      text: "remote response",
+      thread_ts: "100.1",
+    });
+    await h.emit("agent_settled", {}, { ...h.context });
+    await remote;
+    await h.emit("session_shutdown", { reason: "quit" });
+  });
+
+  it("holds FIFO correlation for identical content across two chats and threads", async () => {
+    const h = extensionHarness();
+    await h.emit("session_start", { reason: "startup" });
+    await flush();
+    const app = boltState.apps[0];
+
+    const first = inbound(app, { channel: "C111", text: "same request", ts: "101.1", thread_ts: "100.1" });
+    const second = inbound(app, { channel: "C222", text: "same request", ts: "202.2", thread_ts: "200.2" });
     await flush();
 
     expect(h.sendUserMessage).toHaveBeenCalledTimes(1);
-    expect(h.sendUserMessage).toHaveBeenCalledWith(
-      "[📱 @Ryan via slack]: first request",
-      { deliverAs: "followUp" },
-    );
+    const firstUser = queuedUserMessage(h.sendUserMessage, 0);
+    await h.emit("message_start", { message: firstUser });
+    const firstReplacement = await h.emit("message_end", { message: firstUser });
+    expect(firstReplacement.message.content).toBe("[📱 @Ryan via slack]: same request");
 
     await h.emit("turn_end", assistant("first reply"));
     expect(app.postMessage).toHaveBeenCalledWith({
@@ -167,17 +208,20 @@ describe("real extension remote-turn path", () => {
     await first;
     await flush();
     expect(h.sendUserMessage).toHaveBeenCalledTimes(2);
-    expect(h.sendUserMessage).toHaveBeenLastCalledWith(
-      "[📱 @Ryan via slack]: second request",
-      { deliverAs: "followUp" },
-    );
+    const secondUser = queuedUserMessage(h.sendUserMessage, 1);
+    expect(secondUser.content).not.toBe(firstUser.content);
+    expect(visibleRemoteText(secondUser.content)).toBe(visibleRemoteText(firstUser.content));
+    await h.emit("message_start", { message: secondUser });
+    const secondReplacement = await h.emit("message_end", { message: secondUser });
+    expect(secondReplacement.message.content).toBe("[📱 @Ryan via slack]: same request");
 
     await h.emit("turn_end", assistant("second reply"));
-    expect(app.postMessage).toHaveBeenCalledWith({
+    expect(app.postMessage).toHaveBeenLastCalledWith({
       channel: "C222",
       text: "second reply",
       thread_ts: "200.2",
     });
+    expect(app.postMessage).toHaveBeenCalledTimes(2);
     await h.emit("agent_settled", {}, { ...h.context });
     await second;
     await h.emit("session_shutdown", { reason: "quit" });

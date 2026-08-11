@@ -1,10 +1,11 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { randomBytes } from "node:crypto";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
-import { createCompactFdNotifier, RemoteCompactController } from "./compact-control.js";
+import { createCompactSocketNotifier, RemoteCompactController } from "./compact-control.js";
 import { loadConfig, saveConfig } from "./config.js";
 import { extractTextFromMessage, formatToolCalls, splitMessage } from "./formatting.js";
 import { acquireLock, releaseLock } from "./lock.js";
@@ -22,17 +23,36 @@ import { createStatusWidget } from "./ui/status-widget.js";
  * pi-remote-pilot extension
  * Bridges messenger apps (Telegram, WhatsApp, Slack, Discord) into pi
  */
+const REMOTE_REQUEST_MARKER_RE = /\n\n<!-- pi-messenger-bridge-request:([0-9a-f]{64}) -->$/;
+
+function appendRemoteRequestMarker(text: string, requestId: string): string {
+  return `${text}\n\n<!-- pi-messenger-bridge-request:${requestId} -->`;
+}
+
+function readRemoteRequestMarker(message: UserMessage):
+  | { requestId: string; content: UserMessage["content"] }
+  | undefined {
+  if (typeof message.content !== "string") return undefined;
+  const match = REMOTE_REQUEST_MARKER_RE.exec(message.content);
+  if (!match) return undefined;
+  return {
+    requestId: match[1],
+    content: message.content.slice(0, match.index),
+  };
+}
+
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let activeRemoteTurn:
-    | {
-        chat: PendingRemoteChat;
-        settle: () => void;
-      }
-    | undefined;
+  type RemoteTurn = {
+    requestId: string;
+    chat: PendingRemoteChat;
+    settle: () => void;
+  };
+  const pendingRemoteTurns = new Map<string, RemoteTurn>();
+  let activeRemoteTurn: RemoteTurn | undefined;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
-  const compactNotifier = createCompactFdNotifier();
+  const compactNotifier = createCompactSocketNotifier();
   const compactController = compactNotifier
     ? new RemoteCompactController({
         sendMessage: async (message, text) => {
@@ -210,16 +230,15 @@ export default function (pi: ExtensionAPI): void {
       if (await compactController?.handleAuthorizedMessage(msg)) return;
 
       // Keep the TransportManager's production inbound queue item pending until
-      // Pi confirms this exact agent run has fully settled. sendUserMessage()
-      // only enqueues the prompt; resolving here would let a second chat replace
-      // the response destination before the first turn_end.
+      // Pi confirms this exact agent run has fully settled. Do not bind its
+      // destination yet: sendUserMessage() may only enqueue behind an unrelated
+      // local/TUI turn. An unpredictable request id correlates metadata when
+      // this exact user message actually starts; it is not an authentication
+      // secret and is removed at message_end before persistence/provider use.
       await new Promise<void>((resolve, reject) => {
-        if (activeRemoteTurn) {
-          reject(new Error("Remote turn queue advanced before the active turn settled"));
-          return;
-        }
-
-        activeRemoteTurn = {
+        const requestId = randomBytes(32).toString("hex");
+        const remoteTurn: RemoteTurn = {
+          requestId,
           chat: {
             chatId: msg.chatId,
             transport: msg.transport,
@@ -229,13 +248,16 @@ export default function (pi: ExtensionAPI): void {
           },
           settle: resolve,
         };
+        pendingRemoteTurns.set(requestId, remoteTurn);
 
         const normalizedContent = msg.content.trim();
         const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${normalizedContent}`;
         try {
-          pi.sendUserMessage(taggedMessage, { deliverAs: "followUp" });
+          pi.sendUserMessage(appendRemoteRequestMarker(taggedMessage, requestId), {
+            deliverAs: "followUp",
+          });
         } catch (error) {
-          activeRemoteTurn = undefined;
+          pendingRemoteTurns.delete(requestId);
           reject(error);
         }
       });
@@ -246,6 +268,43 @@ export default function (pi: ExtensionAPI): void {
     });
 
     updateWidget();
+  });
+
+  /**
+   * Bind a queued remote destination only when its exact user message starts.
+   * A local turn that is still finishing while Slack arrives therefore has no
+   * remote destination and cannot leak its turn_end response.
+   */
+  pi.on("message_start", async (event, _context) => {
+    if (event.message.role !== "user") return;
+    const marker = readRemoteRequestMarker(event.message);
+    if (!marker) return;
+
+    const remoteTurn = pendingRemoteTurns.get(marker.requestId);
+    if (!remoteTurn) return;
+    if (activeRemoteTurn) {
+      throw new Error("Remote user message started before the active remote turn settled");
+    }
+    pendingRemoteTurns.delete(marker.requestId);
+    activeRemoteTurn = remoteTurn;
+  });
+
+  /** Remove the internal correlation marker before LLM context/session storage. */
+  pi.on("message_end", async (event, _context) => {
+    if (event.message.role !== "user") return;
+    const marker = readRemoteRequestMarker(event.message);
+    if (!marker) return;
+    if (
+      activeRemoteTurn?.requestId !== marker.requestId &&
+      !pendingRemoteTurns.has(marker.requestId)
+    ) return;
+
+    return {
+      message: {
+        ...event.message,
+        content: marker.content,
+      },
+    };
   });
 
   /**
@@ -329,6 +388,8 @@ export default function (pi: ExtensionAPI): void {
     const remoteTurn = activeRemoteTurn;
     activeRemoteTurn = undefined;
     remoteTurn?.settle();
+    for (const pending of pendingRemoteTurns.values()) pending.settle();
+    pendingRemoteTurns.clear();
     await transportManager.disconnectAll();
     releaseLock();
   });

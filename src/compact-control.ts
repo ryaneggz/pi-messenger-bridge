@@ -1,4 +1,4 @@
-import { closeSync, writeSync } from "node:fs";
+import { createConnection } from "node:net";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ExternalMessage } from "./types.js";
 
@@ -49,7 +49,7 @@ export type CompactContext = Pick<ExtensionContext, "compact" | "isIdle">;
 type CompactControlDependencies = {
   sendMessage: (message: ExternalMessage, text: string) => Promise<void>;
   disconnectTransport: (transport: string) => Promise<void>;
-  notifySupervisor: () => void;
+  notifySupervisor: () => void | Promise<void>;
   waitBeforeDisconnectRetry?: (attempt: number) => Promise<void>;
   onError?: (message: string, error?: unknown) => void;
 };
@@ -210,7 +210,7 @@ export class RemoteCompactController {
 
       if (!this.isCurrent(request) || this.phase !== "disconnecting") return;
       try {
-        this.dependencies.notifySupervisor();
+        await this.dependencies.notifySupervisor();
       } catch (error) {
         this.dependencies.onError?.("Failed to notify supervisor after compaction", error);
       }
@@ -220,23 +220,44 @@ export class RemoteCompactController {
 }
 
 /**
- * Build the harness notification endpoint from an inherited anonymous pipe fd.
- * Node does not pass non-stdio descriptors to ordinary child_process spawns, so
- * tools can see the fd number in the environment but do not possess the pipe.
+ * Build the harness notification client for a private Unix-domain socket.
+ *
+ * The path is only rendezvous metadata, not a credential. The supervising
+ * listener must authorize this exact Pi process with Linux peer credentials
+ * (SO_PEERCRED); a tool child that learns the path still has a different PID.
  */
-export function createCompactFdNotifier(value = process.env.PI_MSG_BRIDGE_COMPACT_FD): (() => void) | undefined {
-  if (!value || !/^[0-9]+$/.test(value)) return undefined;
-  const fd = Number(value);
-  if (!Number.isSafeInteger(fd) || fd < 3) return undefined;
+export function createCompactSocketNotifier(
+  value = process.env.PI_MSG_BRIDGE_COMPACT_SOCKET,
+): (() => Promise<void>) | undefined {
+  if (!value?.startsWith("/") || value.includes("\0")) return undefined;
 
   let used = false;
-  return () => {
+  return async () => {
     if (used) return;
     used = true;
-    try {
-      writeSync(fd, COMPACT_SIGNAL);
-    } finally {
-      closeSync(fd);
-    }
+
+    await new Promise<void>((resolve, reject) => {
+      const socket = createConnection({ path: value });
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        if (error) reject(error);
+        else resolve();
+      };
+
+      socket.once("error", finish);
+      socket.once("connect", () => {
+        socket.write(COMPACT_SIGNAL);
+      });
+      socket.once("data", (reply) => {
+        if (Buffer.from(reply).equals(Buffer.from("A"))) finish();
+        else finish(new Error("Supervisor rejected compact notification"));
+      });
+      socket.once("close", () => {
+        finish(new Error("Supervisor closed compact notification without acknowledgement"));
+      });
+    });
   };
 }

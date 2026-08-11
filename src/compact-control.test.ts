@@ -1,4 +1,5 @@
-import { mkdtempSync, openSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -6,7 +7,7 @@ import {
   COMPACT_ACKNOWLEDGEMENT,
   COMPACT_BUSY_ACKNOWLEDGEMENT,
   COMPACT_INVALID_ACKNOWLEDGEMENT,
-  createCompactFdNotifier,
+  createCompactSocketNotifier,
   MAX_COMPACT_INSTRUCTIONS,
   parseCompactRequest,
   RemoteCompactController,
@@ -115,21 +116,38 @@ describe("remote compact grammar", () => {
 });
 
 describe("one-shot supervisor notifier", () => {
-  it("rejects absent, stdio, and malformed descriptor values", () => {
-    expect(createCompactFdNotifier(undefined)).toBeUndefined();
-    expect(createCompactFdNotifier("2")).toBeUndefined();
-    expect(createCompactFdNotifier("3x")).toBeUndefined();
+  it("rejects absent, relative, and malformed socket paths", () => {
+    expect(createCompactSocketNotifier(undefined)).toBeUndefined();
+    expect(createCompactSocketNotifier("relative.sock")).toBeUndefined();
+    expect(createCompactSocketNotifier("/tmp/bad\0socket")).toBeUndefined();
   });
 
-  it("writes exactly one completion byte and closes its inherited descriptor", () => {
-    const dir = mkdtempSync(join(tmpdir(), "bridge-compact-fd-"));
-    const path = join(dir, "signal");
-    const fd = openSync(path, "w");
-    const notify = createCompactFdNotifier(String(fd));
+  it("connects once and writes exactly one completion byte", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bridge-compact-socket-"));
+    const path = join(dir, "signal.sock");
+    const received: Buffer[] = [];
+    const server = createServer((socket) => {
+      socket.on("data", (chunk) => {
+        received.push(Buffer.from(chunk));
+        socket.end("A");
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, resolve);
+    });
+    chmodSync(path, 0o600);
+
+    const notify = createCompactSocketNotifier(path);
     expect(notify).toBeTypeOf("function");
-    notify?.();
-    notify?.();
-    expect(readFileSync(path)).toEqual(Buffer.from("C"));
+    await notify?.();
+    await notify?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(Buffer.concat(received)).toEqual(Buffer.from("C"));
+
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
   });
 });
 
