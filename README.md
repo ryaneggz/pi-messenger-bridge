@@ -74,6 +74,32 @@ export PI_SLACK_BOT_TOKEN="xoxb-..."
 export PI_SLACK_APP_TOKEN="xapp-..."
 ```
 
+##### Optional supervised compaction control
+
+Supervisors may opt in to an acknowledgement-first Slack compaction control by
+passing `PI_MSG_BRIDGE_COMPACT_FD=<fd>`, where `<fd>` is the write end of a
+private inherited one-shot pipe. The bridge then recognizes only these complete,
+case-insensitive messages **after normal Slack authorization**:
+
+```text
+compact session
+compact current session
+compact the current session
+/compact [custom instructions]
+```
+
+The bridge posts the acknowledgement directly to the originating chat/thread,
+waits for any active agent turn to settle, calls Pi's documented `ctx.compact`,
+then disconnects Slack before writing one byte to the pipe. A failed Slack post
+or compaction does not signal. Overlapping inbound messages are serialized and
+held out of the replaced context. Custom instructions are validated untrimmed,
+reject controls, and are limited to 500 Unicode code points.
+
+This is an embedding API, not a native Slack slash command. Do not set the
+variable to a pathname, regular file, or public FIFO. Keep the read end in the
+exact process supervisor and do not pass the write descriptor to tool child
+processes.
+
 #### Discord
 
 1. Create a new application in the [Developer Portal](https://discord.com/developers/applications)
@@ -182,6 +208,7 @@ Environment variables override file config:
 - `PI_WHATSAPP_AUTH_PATH` — WhatsApp session directory (default: `~/.pi/msg-bridge-whatsapp-auth`)
 - `PI_SLACK_BOT_TOKEN` — Slack bot token (xoxb-...)
 - `PI_SLACK_APP_TOKEN` — Slack app token (xapp-...)
+- `PI_MSG_BRIDGE_COMPACT_FD` — optional inherited private one-shot pipe descriptor for supervised Slack compaction (advanced embedding API)
 - `PI_DISCORD_TOKEN` — Discord bot token
 - `PI_MATRIX_HOMESERVER` — Matrix homeserver URL (e.g. `https://matrix.org`)
 - `PI_MATRIX_ACCESS_TOKEN` — Matrix access token

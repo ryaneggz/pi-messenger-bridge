@@ -1,0 +1,226 @@
+import { closeSync, writeSync } from "node:fs";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExternalMessage } from "./types.js";
+
+export const MAX_COMPACT_INSTRUCTIONS = 500;
+export const COMPACT_ACKNOWLEDGEMENT =
+  "Compaction requested. I’ll compact this session, then the gateway will restart and reconnect.";
+export const COMPACT_BUSY_ACKNOWLEDGEMENT =
+  "Session compaction is already in progress. Please retry after the gateway reconnects.";
+export const COMPACT_INVALID_ACKNOWLEDGEMENT =
+  `Compaction instructions must be ${MAX_COMPACT_INSTRUCTIONS} characters or fewer and contain no control characters.`;
+
+const NATURAL_COMMAND_RE = /^(?:compact session|compact current session|compact the current session)$/i;
+const SLASH_COMMAND_RE = /^\/compact(?: ([\s\S]*))?$/i;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const COMPACT_SIGNAL = Buffer.from([0x43]);
+
+export type CompactRequestParseResult =
+  | { kind: "none" }
+  | { kind: "request"; customInstructions?: string }
+  | { kind: "reject"; reason: "control-characters" | "instructions-too-long" };
+
+export function parseCompactRequest(text: string): CompactRequestParseResult {
+  const body = text.replace(/^ +| +$/g, "");
+  if (NATURAL_COMMAND_RE.test(body)) return { kind: "request" };
+
+  const slash = SLASH_COMMAND_RE.exec(body);
+  if (!slash) return { kind: "none" };
+
+  // Validate the exact, untrimmed capture. Trimming first would let leading or
+  // trailing tabs/newlines/control bytes disappear before validation.
+  const rawInstructions = slash[1];
+  if (rawInstructions === undefined || /^ *$/.test(rawInstructions)) {
+    return { kind: "request" };
+  }
+  if (CONTROL_RE.test(rawInstructions)) {
+    return { kind: "reject", reason: "control-characters" };
+  }
+  if (Array.from(rawInstructions).length > MAX_COMPACT_INSTRUCTIONS) {
+    return { kind: "reject", reason: "instructions-too-long" };
+  }
+
+  const customInstructions = rawInstructions.replace(/^ +| +$/g, "");
+  return customInstructions ? { kind: "request", customInstructions } : { kind: "request" };
+}
+
+export type CompactContext = Pick<ExtensionContext, "compact" | "isIdle">;
+
+type CompactControlDependencies = {
+  sendMessage: (message: ExternalMessage, text: string) => Promise<void>;
+  disconnectTransport: (transport: string) => Promise<void>;
+  notifySupervisor: () => void;
+  onError?: (message: string, error?: unknown) => void;
+};
+
+type ActiveRequest = {
+  id: number;
+  generation: number;
+  message: ExternalMessage;
+  context: CompactContext;
+  customInstructions?: string;
+};
+
+type Phase = "idle" | "acknowledging" | "acknowledged" | "compacting" | "disconnecting";
+
+/**
+ * Opt-in, authenticated remote compaction controller.
+ *
+ * Call handleAuthorizedMessage only after transport authorization succeeds.
+ * The controller posts the acknowledgement directly to that exact message's
+ * chat/thread, waits for an already-active agent run to settle, and never binds
+ * compaction to an unrelated turn_end event.
+ */
+export class RemoteCompactController {
+  private generation = 0;
+  private nextRequestId = 0;
+  private phase: Phase = "idle";
+  private context: CompactContext | undefined;
+  private active: ActiveRequest | undefined;
+
+  constructor(private readonly dependencies: CompactControlDependencies) {}
+
+  startSession(context: CompactContext): void {
+    this.generation += 1;
+    this.context = context;
+    this.phase = "idle";
+    this.active = undefined;
+  }
+
+  shutdownSession(): void {
+    this.generation += 1;
+    this.context = undefined;
+    this.phase = "idle";
+    this.active = undefined;
+  }
+
+  async handleAuthorizedMessage(message: ExternalMessage): Promise<boolean> {
+    if (message.transport !== "slack") return false;
+
+    if (this.phase !== "idle") {
+      await this.dependencies.sendMessage(message, COMPACT_BUSY_ACKNOWLEDGEMENT);
+      return true;
+    }
+
+    const parsed = parseCompactRequest(message.content);
+    if (parsed.kind === "none") return false;
+    if (parsed.kind === "reject") {
+      await this.dependencies.sendMessage(message, COMPACT_INVALID_ACKNOWLEDGEMENT);
+      return true;
+    }
+
+    const context = this.context;
+    if (!context) return false;
+
+    const request: ActiveRequest = {
+      id: ++this.nextRequestId,
+      generation: this.generation,
+      message,
+      context,
+      customInstructions: parsed.customInstructions,
+    };
+    this.active = request;
+    this.phase = "acknowledging";
+
+    try {
+      // Delivery success is the commit point. A failed Slack post must not
+      // compact, disconnect, or signal the supervisor.
+      await this.dependencies.sendMessage(message, COMPACT_ACKNOWLEDGEMENT);
+    } catch (error) {
+      if (this.isCurrent(request)) {
+        this.phase = "idle";
+        this.active = undefined;
+      }
+      this.dependencies.onError?.("Failed to acknowledge remote compaction", error);
+      return true;
+    }
+
+    if (!this.isCurrent(request)) return true;
+    this.phase = "acknowledged";
+    this.startCompactionWhenIdle(request);
+    return true;
+  }
+
+  agentSettled(context: CompactContext): void {
+    const request = this.active;
+    if (!request || request.context !== context || this.phase !== "acknowledged") return;
+    this.startCompactionWhenIdle(request);
+  }
+
+  private isCurrent(request: ActiveRequest): boolean {
+    return (
+      this.active?.id === request.id &&
+      this.active.generation === request.generation &&
+      request.generation === this.generation &&
+      request.context === this.context
+    );
+  }
+
+  private startCompactionWhenIdle(request: ActiveRequest): void {
+    if (!this.isCurrent(request) || this.phase !== "acknowledged" || !request.context.isIdle()) return;
+
+    this.phase = "compacting";
+    try {
+      request.context.compact({
+        customInstructions: request.customInstructions,
+        onComplete: () => {
+          void this.complete(request);
+        },
+        onError: (error) => {
+          if (!this.isCurrent(request)) return;
+          this.phase = "idle";
+          this.active = undefined;
+          this.dependencies.onError?.("Remote compaction failed", error);
+        },
+      });
+    } catch (error) {
+      if (!this.isCurrent(request)) return;
+      this.phase = "idle";
+      this.active = undefined;
+      this.dependencies.onError?.("Remote compaction could not start", error);
+    }
+  }
+
+  private async complete(request: ActiveRequest): Promise<void> {
+    if (!this.isCurrent(request) || this.phase !== "compacting") return;
+
+    // Close the logical intake gate synchronously, then stop the physical Slack
+    // transport before notifying the supervisor. Late inbound callbacks see the
+    // non-idle phase and cannot enter Pi's replaced session context.
+    this.phase = "disconnecting";
+    try {
+      await this.dependencies.disconnectTransport(request.message.transport);
+    } catch (error) {
+      this.dependencies.onError?.("Failed to disconnect transport after compaction", error);
+    }
+
+    if (!this.isCurrent(request) || this.phase !== "disconnecting") return;
+    try {
+      this.dependencies.notifySupervisor();
+    } catch (error) {
+      this.dependencies.onError?.("Failed to notify supervisor after compaction", error);
+    }
+  }
+}
+
+/**
+ * Build the harness notification endpoint from an inherited anonymous pipe fd.
+ * Node does not pass non-stdio descriptors to ordinary child_process spawns, so
+ * tools can see the fd number in the environment but do not possess the pipe.
+ */
+export function createCompactFdNotifier(value = process.env.PI_MSG_BRIDGE_COMPACT_FD): (() => void) | undefined {
+  if (!value || !/^[0-9]+$/.test(value)) return undefined;
+  const fd = Number(value);
+  if (!Number.isSafeInteger(fd) || fd < 3) return undefined;
+
+  let used = false;
+  return () => {
+    if (used) return;
+    used = true;
+    try {
+      writeSync(fd, COMPACT_SIGNAL);
+    } finally {
+      closeSync(fd);
+    }
+  };
+}

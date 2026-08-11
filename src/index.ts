@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
+import { createCompactFdNotifier, RemoteCompactController } from "./compact-control.js";
 import { loadConfig, saveConfig } from "./config.js";
 import { extractTextFromMessage, formatToolCalls, hasToolCalls, splitMessage } from "./formatting.js";
 import { acquireLock, releaseLock } from "./lock.js";
@@ -26,6 +27,27 @@ export default function (pi: ExtensionAPI): void {
   let pendingRemoteChat: PendingRemoteChat | null = null;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  const compactNotifier = createCompactFdNotifier();
+  const compactController = compactNotifier
+    ? new RemoteCompactController({
+        sendMessage: async (message, text) => {
+          await transportManager.sendMessage(
+            message.chatId,
+            message.transport,
+            text,
+            message.threadId
+          );
+        },
+        disconnectTransport: async (transport) => {
+          await transportManager.disconnectTransport(transport);
+        },
+        notifySupervisor: compactNotifier,
+        onError: (message, error) => {
+          const detail = error instanceof Error ? `: ${error.message}` : "";
+          console.error(`[msg-bridge] ${message}${detail}`);
+        },
+      })
+    : undefined;
 
   /**
    * Update status widget
@@ -68,6 +90,7 @@ export default function (pi: ExtensionAPI): void {
    */
   pi.on("session_start", async (_event, context) => {
     ctx = context;
+    compactController?.startSession(context);
 
     const config = loadConfig();
 
@@ -175,7 +198,12 @@ export default function (pi: ExtensionAPI): void {
       ctx.ui.notify(`❌ Transport initialization failed: ${err.message}`, "error");
     });
 
-    transportManager.onMessage((msg) => {
+    transportManager.onMessage(async (msg) => {
+      // This callback receives only transport-authorized messages. The compact
+      // controller owns its exact request end-to-end: origin/thread ack,
+      // compaction, Slack intake shutdown, then private supervisor notification.
+      if (await compactController?.handleAuthorizedMessage(msg)) return;
+
       pendingRemoteChat = {
         chatId: msg.chatId,
         transport: msg.transport,
@@ -261,10 +289,16 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
+  pi.on("agent_settled", async (_event, context) => {
+    compactController?.agentSettled(context);
+  });
+
   /**
-   * Cleanup on session exit — release lock and disconnect transports
+   * Cleanup on session exit — invalidate late compact callbacks, release lock,
+   * and disconnect transports.
    */
   pi.on("session_shutdown", async (_event, _context) => {
+    compactController?.shutdownSession();
     await transportManager.disconnectAll();
     releaseLock();
   });
