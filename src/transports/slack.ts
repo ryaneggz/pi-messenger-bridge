@@ -1,6 +1,8 @@
 import type { ChallengeAuth } from "../auth/challenge-auth.js";
+import { splitMessage } from "../formatting.js";
 import type { ExternalMessage } from "../types.js";
 import type { ITransportProvider } from "./interface.js";
+import { formatForSlack } from "./slack-utils.js";
 
 // Dynamic import for ESM modules
 type App = any;
@@ -300,12 +302,17 @@ export class SlackProvider implements ITransportProvider {
     }
     if (!text?.trim()) return;
 
+    const formatted = formatForSlack(text);
+    const chunks = splitMessage(formatted, 4000);
+
     try {
-      await this.app.client.chat.postMessage({
-        channel: chatId,
-        text: text,
-        ...(threadId ? { thread_ts: threadId } : {}),
-      });
+      for (const chunk of chunks) {
+        await this.app.client.chat.postMessage({
+          channel: chatId,
+          text: chunk,
+          ...(threadId ? { thread_ts: threadId } : {}),
+        });
+      }
     } catch (error) {
       throw new Error(`Slack send failed: ${(error as Error).message}`);
     }

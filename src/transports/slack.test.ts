@@ -45,6 +45,38 @@ describe("SlackProvider.sendMessage", () => {
     expect(payload).not.toHaveProperty("thread_ts");
     expect(payload).toMatchObject({ channel: "C123", text: "hi" });
   });
+
+  it("formats outbound markdown as Slack mrkdwn", async () => {
+    const { provider, postMessage } = makeProvider();
+
+    await provider.sendMessage(
+      "C123",
+      "## Update\n**Done** with *checks* & [docs](https://example.com)",
+      "1680000000.0001",
+    );
+
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith({
+      channel: "C123",
+      text: "*Update*\n*Done* with _checks_ &amp; <https://example.com|docs>",
+      thread_ts: "1680000000.0001",
+    });
+  });
+
+  it("splits formatted messages exceeding 4000 chars and preserves thread_ts", async () => {
+    const { provider, postMessage } = makeProvider();
+    const raw = Array.from({ length: 1000 }, () => "a & b").join("\n");
+
+    await provider.sendMessage("C123", raw, "1680000000.0002");
+
+    expect(postMessage.mock.calls.length).toBeGreaterThan(1);
+    for (const [payload] of postMessage.mock.calls) {
+      expect(payload.channel).toBe("C123");
+      expect(payload.thread_ts).toBe("1680000000.0002");
+      expect(payload.text.length).toBeLessThanOrEqual(4000);
+      expect(payload.text).toContain("&amp;");
+    }
+  });
 });
 
 describe("SlackProvider admin slash commands", () => {
