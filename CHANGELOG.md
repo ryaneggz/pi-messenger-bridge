@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Send delayed Slack replies to the original channel thread or direct message ([PR](https://github.com/ryaneggz/pi-messenger-bridge/pulls?q=is%3Apr+head%3Abug%2Fpi-slack-delivery)).
+
 ## [0.4.0] - 2026-05-09
 
 ### Added

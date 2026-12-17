@@ -1,11 +1,10 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { loadConfig, saveConfig } from "./config.js";
-import { extractTextFromMessage, formatToolCalls, hasToolCalls, splitMessage } from "./formatting.js";
+import { registerDelivery } from "./delivery.js";
 import { acquireLock, releaseLock } from "./lock.js";
 import { DiscordProvider } from "./transports/discord.js";
 import { TransportManager } from "./transports/manager.js";
@@ -13,7 +12,7 @@ import { MatrixProvider } from "./transports/matrix.js";
 import { SlackProvider } from "./transports/slack.js";
 import { TelegramProvider } from "./transports/telegram.js";
 import { WhatsAppProvider } from "./transports/whatsapp.js";
-import type { PendingRemoteChat, TransportStatus } from "./types.js";
+import type { TransportStatus } from "./types.js";
 import { openMainMenu } from "./ui/main-menu.js";
 import { createStatusWidget } from "./ui/status-widget.js";
 
@@ -23,9 +22,9 @@ import { createStatusWidget } from "./ui/status-widget.js";
  */
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let pendingRemoteChat: PendingRemoteChat | null = null;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  const delivery = registerDelivery(pi, transportManager, message => ctx.ui.notify(message, "warning"));
 
   /**
    * Update status widget
@@ -67,6 +66,7 @@ export default function (pi: ExtensionAPI): void {
    * Initialize extension
    */
   pi.on("session_start", async (_event, context) => {
+    delivery.reset();
     ctx = context;
 
     const config = loadConfig();
@@ -175,17 +175,7 @@ export default function (pi: ExtensionAPI): void {
       ctx.ui.notify(`❌ Transport initialization failed: ${err.message}`, "error");
     });
 
-    transportManager.onMessage((msg) => {
-      pendingRemoteChat = {
-        chatId: msg.chatId,
-        transport: msg.transport,
-        username: msg.username,
-        messageId: msg.messageId,
-      };
-
-      const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      pi.sendUserMessage(taggedMessage, { deliverAs: "followUp" });
-    });
+    transportManager.onMessage(delivery.inbound);
 
     transportManager.onError((err, transport) => {
       ctx.ui.notify(`❌ ${transport} error: ${err.message}`, "error");
@@ -195,74 +185,10 @@ export default function (pi: ExtensionAPI): void {
   });
 
   /**
-   * Handle turn start - send typing indicator
-   */
-  pi.on("turn_start", async (_event, _context) => {
-    if (pendingRemoteChat) {
-      try {
-        await transportManager.sendTyping(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport
-        );
-      } catch (_err) {
-        // Ignore typing indicator errors
-      }
-    }
-  });
-
-  /**
-   * Handle turn end - send response back to messenger
-   */
-  pi.on("turn_end", async (event, _context) => {
-    if (!pendingRemoteChat) return;
-
-    try {
-      const message = event.message as AssistantMessage;
-      const responseText = extractTextFromMessage(message);
-      const toolCallsText = formatToolCalls(message);
-      const hasPendingTools = hasToolCalls(message);
-      const config = loadConfig();
-
-      const parts: string[] = [];
-      const trimmedResponse = responseText.trim();
-      if (trimmedResponse) parts.push(trimmedResponse);
-      if (toolCallsText && !config.hideToolCalls) parts.push(toolCallsText);
-
-      if (parts.length === 0) {
-        // Nothing to send this turn — don't touch pendingRemoteChat;
-        // a future turn_end may have the actual response text.
-        return;
-      }
-
-      const fullText = parts.join("\n\n");
-
-      // Split long messages for Telegram's 4096 char limit
-      const chunks = splitMessage(fullText, 4000);
-      for (const chunk of chunks) {
-        await transportManager.sendMessage(
-          pendingRemoteChat.chatId,
-          pendingRemoteChat.transport,
-          chunk
-        );
-      }
-
-      if (!hasPendingTools) {
-        pendingRemoteChat = null;
-      }
-    } catch (err) {
-      const transport = pendingRemoteChat?.transport ?? "unknown";
-      ctx.ui.notify(
-        `Failed to send response to ${transport}: ${(err as Error).message}`,
-        "error"
-      );
-      pendingRemoteChat = null;
-    }
-  });
-
-  /**
    * Cleanup on session exit — release lock and disconnect transports
    */
   pi.on("session_shutdown", async (_event, _context) => {
+    delivery.reset();
     await transportManager.disconnectAll();
     releaseLock();
   });
@@ -333,6 +259,7 @@ export default function (pi: ExtensionAPI): void {
         break;
 
       case "disconnect": {
+        delivery.reset();
         await transportManager.disconnectAll();
         releaseLock();
         const cfg = loadConfig();
